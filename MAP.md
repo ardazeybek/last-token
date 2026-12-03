@@ -30,8 +30,8 @@
    big tool outputs; stub ids in `$.store` per conversation, re-applied to every request (stable cached prefix).
    `coldDigest` (1.5.0): after a cold gap with ≥80K chars of history, the request carries the ctx.py digest + the new
    prompt only (UI keeps everything); the cut is stored per conversation and re-applied while warm.
-   `autoNewChat` (1.9.0): same cut on the first request of a new task while warm when `new_chat.pct` > 0 (a fresh chat inside this one; band says so, red line hidden).
-   Band above the prompt (1.7.0): green `Last Token Active −N% quota`, red new-chat line from the 2nd task on, when a fresh chat is ≥25 % cheaper for the next task with a warm cache (`new_chat_hint`: median requests/task × carried ctx × cache read vs 1.5 × first-request write); status line = off (1.7.1: the band says it).
+   `autoNewChat`: same cut on the first request of a new task while warm when `new_chat.pct` > 0 (a fresh chat inside this one; band says so, red line hidden).
+   Band above the prompt: green `Last Token Active −N% quota`, red new-chat line from the 2nd task on, when a fresh chat is ≥25 % cheaper for the next task with a warm cache (`new_chat_hint`: median requests/task × carried ctx × cache read vs 1.5 × first-request write); status line = off (the band says it).
    `ui.render` folds only our digest rows (DIGEST_HEAD + `.ctx/archive/`). Paused session → native.
 7. Savings: `turn.complete` → `ctx.py panel --session` → `savings()` (native-only counterfactual) +
    `quota_report()` (QUOTA_W × MODEL_MUL, main + subagents) → `$.state` → "Quota savings" pane + status line (`/lt-savings`).
