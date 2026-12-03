@@ -21,6 +21,13 @@
   --mono: 'JetBrains Mono', ui-monospace, monospace;
   --pad: 64px;
 }
+/* Dark tokens — render.sh draws <name>-dark.png with these (GitHub dark theme) */
+[data-theme="dark"] {
+  --paper: #1F1E1C; --edge: #3A3935; --ink: #F5F4EE; --ink-2: #CAC8BF; --ink-3: #9C9A91;
+  --rule: #3A3935; --grid: #2A2926; --brand-soft: #4A2E24;
+  --cost: #DAD8CE; --cost-soft: #3A3935; --base: #6E6C63;
+}
+
 
 /* Canvas: fixed 1280 px wide, transparent outside the rounded panel */
 * { box-sizing: border-box; margin: 0; padding: 0; }
