@@ -479,3 +479,38 @@ Quality equal (rules 99 %, recall 100 %, applied 100 %). One `new` run had a fai
 ## 1.6.0 new-chat hint (2026-11-28) — no new round
 Status line shows `new task? new chat −N%/msg` once the context is ≥1.6× and ≥50K above the session's
 first request (a fresh chat's size). Advice only; does not change what a bench run does.
+
+## Round 25 — terse final reply + file purposes in the code map (2026-11-28)
+- Levers: rule 6 adds "final reply: answer first, ≤5 short lines, no headings/tables for short answers, never echo
+  edited code"; `map`/`outline` show each file's purpose (its header comment); rule 4 says use the code map before
+  opening code (real use: 15 code-map calls in 4,516).
+- Haiku low, cond n, x2, prev = 1.7.1:
+
+| version | quota % runs | mean | calls |
+|---|---|---|---|
+| 1.7.1 | 3.42 / 3.48 | 3.45 | 177 / 178 |
+| new | 3.62 / 3.25 | **3.44 (±0 %)** | 176 / 177 |
+
+Quality equal (rules 99–100 %, recall 100 %, applied 100 %, tests ok). Neutral on the bench (its replies are already
+short, its fixture is small); kept for real use, where `bench/usage.py` will show whether output/call and code-map use move.
+
+## Round 26 — session note (Stop hook) + new-chat hint fix (2026-11-28)
+- Levers: `hook-stop` keeps one note + one INDEX line per session (prompts, edited files, last reply) so a new
+  chat knows earlier chats without reading them; new-chat hint only from the 2nd task on. `global on` also caps
+  skill descriptions at 400 chars (user level: not visible here, `--setting-sources project`).
+- Haiku low, cond n, x2 vs round 25's 1.7.1 runs:
+
+| version | quota % runs | mean | calls |
+|---|---|---|---|
+| 1.7.1 (r25) | 3.42 / 3.48 | 3.45 | 177 / 178 |
+| new | 3.21 / 3.82 | 3.52 (+2 %, noise) | 167 / 181 |
+
+Quality equal (rules 99–100 %, recall 100 %, applied 100 %). new1's test failure = two Haiku-written test files
+that cannot import the package (model noise, as in round 23). The bench is one long session, so the session note's
+benefit (next chat) is not measured here; kept.
+
+### Round 27 — 1.9.0 autoNewChat on vs off (Haiku, `--effort low`, each twice)
+Off = same 1.9.0 system with `autoNewChat: false`. Quota %: off 3.33 / 3.84 (mean 3.59), on 3.57 / 3.43 (mean 3.50).
+Quality equal (rules 98–100 %, recall and applied 100 %, all tests ok). The fixture peaks at ~63K context
+(32 % fill), below the size where a fresh chat pays, so the auto switch never fired: the gap is run noise.
+A long-task fixture is needed to measure it. Results: `results/r27-*.json`.

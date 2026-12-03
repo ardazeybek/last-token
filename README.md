@@ -55,7 +55,7 @@ You keep working like always. Last Token works in the background and shows you w
 
 ## 🚦 It tells you when to start fresh
 
-<p align="center"><img src="assets/whats-new.png" width="100%" alt="A live line above your prompt. Green: Last Token Active −68% quota. Red when it pays off: This chat is long. Starting a new chat for your next task uses about 47% less quota per message. Also new: new-chat hint, cold digest after an hour away, code map that jumps to a function, terse mode with no preambles or recaps." /></p>
+<p align="center"><img src="assets/whats-new.png" width="100%" alt="Long chat? It starts fresh for you. When a fresh chat would cost less, your next task quietly starts from a short summary and you stay in the same chat. The line above your prompt: Last Token Active −68% quota. Long chat: this task started from a short summary (about 43% less quota per message). Earlier messages stay on screen. Auto fresh start: no more new chats. Honest math: counts real cache prices and task length, switches only when it saves 25 % or more. Cold digest after an hour away. Chat notes: every chat leaves a one-line note so the next one knows what you did." /></p>
 
 ## ✨ Why Last Token?
 

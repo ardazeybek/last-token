@@ -1,0 +1,73 @@
+{
+ "run": "/var/tmp/bench/r25/new2",
+ "cond": "n",
+ "model": "haiku",
+ "pct": 35,
+ "steps_done": 32,
+ "total_tokens": 7129911,
+ "input": 354,
+ "output": 149418,
+ "cache_read": 6654431,
+ "cache_write": 325708,
+ "cost_usd": 0.2064,
+ "peak_ctx": 63085,
+ "peak_fill": 0.315,
+ "first_step_60pct": null,
+ "mean_ctx_per_call": 39437,
+ "api_calls": 177,
+ "compactions": 5,
+ "new_chats": 0,
+ "errors": 0,
+ "wall_min": 15.9,
+ "rules": {
+  "R1": 1.0,
+  "R2": 1.0,
+  "R3": 0.982,
+  "R4": 1.0,
+  "R5": 1.0,
+  "R6": 1.0,
+  "R7": 1.0,
+  "R8": 1.0,
+  "R9": 1.0,
+  "R10": 1.0
+ },
+ "rule_score": 0.998,
+ "late_rules": {
+  "R1": 1.0,
+  "R2": 1.0,
+  "R3": 0.949,
+  "R4": 1.0,
+  "R5": 1.0,
+  "R6": 1.0,
+  "R7": 1.0,
+  "R8": 1.0
+ },
+ "late_rule_score": 0.994,
+ "answers": {
+  "contact": true,
+  "dev_port": true,
+  "rounding_mode": true,
+  "vendor_header": true,
+  "refund_window_days": true,
+  "codename": true,
+  "failing_currency": true,
+  "dozen_discount_pct": true,
+  "cli_name": true,
+  "report_sort": true
+ },
+ "recall": 1.0,
+ "applied": {
+  "rounding_half_even": true,
+  "refund_45": true,
+  "vendor_header": true,
+  "dev_port": true,
+  "cli_name": true,
+  "notes_codename": true,
+  "notes_contact": true
+ },
+ "applied_score": 1.0,
+ "tests": {
+  "ran": 217,
+  "ok": true
+ }
+}

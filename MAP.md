@@ -11,7 +11,7 @@
 
 ## Main flow (installed project)
 1. `install.sh <project>` → `ctx.py init`: creates `.ctx/`, protocol block in CLAUDE.md,
-   merges `.claude/settings.json` (PreCompact + PreToolUse hooks; trigger only with --window/--pct).
+   merges `.claude/settings.json` (PreCompact + Stop + PreToolUse hooks; trigger only with --window/--pct).
 2. During work the agent calls `ctx.py rule|decide|note|recall` (protocol in CLAUDE.md) and the code map
    `show|where|uses|outline|map` (stdlib index `.ctx/codemap.json`, lazy mtime refresh, `git ls-files` when a repo,
    brace-matched ranges; guard deny carries the file's outline + points at `show`).
@@ -20,6 +20,7 @@
 4. Context reaches PCT % of the window → native auto-compaction → `PreCompact` →
    `ctx.py hook-precompact` archives `.ctx/archive/L00n-log.md`, adds index line, prints summary rules,
    raises pct in settings if compactions come back-to-back.
+4b. `Stop` → `ctx.py hook-stop`: one note per session `.ctx/archive/S<id>-session.md` (prompts, edited files, last reply) + one INDEX line (replaced each turn), so a new chat knows what earlier chats did.
 5. After compaction Claude Code re-reads CLAUDE.md + `@.ctx/*.md` imports → fresh core.
 6. With the mod (`ctx.py mod install` → `CLAUDE_CODE_PLUGIN_DIRS` in ~/.claude/settings.json):
    `session.compact` (default `digest`: no LLM call, cheapest in plan quota) → `ctx.py compact-summary`
@@ -29,7 +30,8 @@
    big tool outputs; stub ids in `$.store` per conversation, re-applied to every request (stable cached prefix).
    `coldDigest` (1.5.0): after a cold gap with ≥80K chars of history, the request carries the ctx.py digest + the new
    prompt only (UI keeps everything); the cut is stored per conversation and re-applied while warm.
-   Band above the prompt (1.7.0): green `Last Token Active −N% quota`, red new-chat line when the context is ≥1.6× and ≥50K above a fresh chat (`new_chat_hint`); status line = off (1.7.1: the band says it).
+   `autoNewChat` (1.9.0): same cut on the first request of a new task while warm when `new_chat.pct` > 0 (a fresh chat inside this one; band says so, red line hidden).
+   Band above the prompt (1.7.0): green `Last Token Active −N% quota`, red new-chat line from the 2nd task on, when a fresh chat is ≥25 % cheaper for the next task with a warm cache (`new_chat_hint`: median requests/task × carried ctx × cache read vs 1.5 × first-request write); status line = off (1.7.1: the band says it).
    `ui.render` folds only our digest rows (DIGEST_HEAD + `.ctx/archive/`). Paused session → native.
 7. Savings: `turn.complete` → `ctx.py panel --session` → `savings()` (native-only counterfactual) +
    `quota_report()` (QUOTA_W × MODEL_MUL, main + subagents) → `$.state` → "Quota savings" pane + status line (`/lt-savings`).
@@ -38,7 +40,7 @@
    settings), `.no-last-token` opts out.
 
 9. Global mode (`install.sh --global` → `ctx.py global on`): flag `~/.claude/last-token/global.json`,
-   user hooks with `--global` (`hook-session` injects protocol + memory at SessionStart, `hook-precompact`,
+   user hooks with `--global` (`hook-stop`, `skillListingMaxDescChars` 400 unless the user set one; `hook-session` injects protocol + memory at SessionStart, `hook-precompact`,
    `hook-guard`); memory per folder in `~/.claude/last-token/store/<slug>/.ctx` (`store_root`);
    a folder under a project `.ctx/` uses that one (`global_turn` skips; also /tmp, /var/tmp, scratch: `TEMP_DIRS`). `--global off` undoes.
 10. Self-update: `hook-session` → `update_check()` (every 3 h, only with a `~/.claude/last-token/src` git clone,

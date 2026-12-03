@@ -20,6 +20,7 @@ const DEFAULTS = {
   // same stubs are applied to every later request so the cached prefix stays identical. false = off.
   coldPrune: true,
   coldDigest: true,        // after a cold gap, history before the new prompt → ctx.py digest (request only; the UI keeps it all)
+  autoNewChat: true,       // warm cache, new task, a fresh chat cheaper (ctx.py new_chat pct) → same digest cut: a fresh chat inside this one
   coldDigestMinChars: 80000, // only when that history is at least this big
   coldSeconds: 3630,        // gap that counts as a cold cache (TTL 1 h + margin)
   pruneKeepTurns: 3,        // tool outputs of the newest N user prompts stay whole
@@ -34,6 +35,7 @@ const DIGEST_HEAD = '[last-token compaction:'
 const PANE = 'last-token-savings'
 const PANE_TITLE = 'Quota savings'
 
+const switched = atom({ plugin: 'last-token', key: 'switched' } as const, 0)  // last auto new-chat saving %
 const pruned = atom({ plugin: 'last-token', key: 'pruned' } as const, { outputs: 0, tokens: 0 })
 
 // FNV-1a hash of a string, as 8 hex digits (conversation key for the pruning store).
@@ -353,18 +355,25 @@ export const register: Register = on => {
     const st = ((await $.store.get(key)) as PruneState | undefined) ?? { t: 0, ids: [] }
     const now = await $.clock.now()
     // Cold digest: the whole context is re-written now anyway, so re-write a digest instead of the history.
-    if (c.coldDigest && req.messages.length >= 3 && isCold(st, now, c.coldSeconds)) {
-      const n = lastPrompt(req.messages)
-      if (n > 0 && charsBefore(req.messages, n) >= c.coldDigestMinChars) {
+    // Auto new chat: warm cache, first request of a new task, and ctx.py measured a fresh chat as cheaper.
+    const cold = isCold(st, now, c.coldSeconds)
+    const n0 = lastPrompt(req.messages)
+    const gain = !cold && c.autoNewChat && n0 > 0 && n0 === req.messages.length - 1 && n0 !== st.cut?.n
+      ? ((await read($, savings))?.new_chat?.pct ?? 0) : 0
+    if (n0 > 0 && n0 === req.messages.length - 1 && gain === 0 && (await read($, switched))) await update($, switched, () => 0)
+    if ((c.coldDigest && cold) || gain > 0) {
+      const n = n0
+      if (req.messages.length >= 3 && n > 0 && charsBefore(req.messages, n) >= c.coldDigestMinChars) {
         const run = await runCtx($, c, ['compact-summary'], {
           cwd: c.root, timeoutMs: 20000, env: { CTX_RECENT_CHARS: String(c.recentChars) },
-          stdin: JSON.stringify({ session_id: await $.session.id(), cwd: c.root, trigger: 'cold' }),
+          stdin: JSON.stringify({ session_id: await $.session.id(), cwd: c.root, trigger: cold ? 'cold' : 'fresh' }),
         }).catch(() => null)
         const digest = run?.exitCode === 0 ? String(run.stdout).trim() : ''
         if (digest.startsWith(DIGEST_HEAD)) {
           st.cut = { n, head: hash(JSON.stringify(req.messages[n].content)), digest }
           st.ids = []
-          await dbg($, c, `cold digest ${key}: ${n} messages → ${digest.length} chars`)
+          if (!cold) await update($, switched, () => gain)
+          await dbg($, c, `${cold ? 'cold' : 'fresh'} digest ${key}: ${n} messages → ${digest.length} chars`)
         }
       }
     }
@@ -460,10 +469,13 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const pct = s.quota_pct ?? 0
     const nc = s.new_chat?.pct ?? 0
+    const sw = await read($, switched)
+    const autoNew = !!(await config($))?.autoNewChat
     return (
       <Box flexDirection="column">
         <Text><Text color="green" bold>Last Token Active</Text>{pct > 0 ? <Text color="green">{`  −${pct}% quota`}</Text> : null}</Text>
-        {nc > 0 ? <Text color="red">{`This chat is long. Starting a new chat for your next task uses about ${nc}% less quota per message.`}</Text> : null}
+        {sw > 0 ? <Text dimColor>{`Long chat: this task started from a short summary (about ${sw}% less quota per message). Earlier messages stay on screen.`}</Text> : null}
+        {nc > 0 && !autoNew ? <Text color="red">{`This chat is long. Starting a new chat for your next task uses about ${nc}% less quota per message.`}</Text> : null}
       </Box>
     )
   })

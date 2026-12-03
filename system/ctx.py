@@ -4,7 +4,7 @@
 Single stdlib-only script. Installed into a project as .ctx/ctx.py.
 Commands (agent/user): init, rule, decide, note, recall, check, status, audit, pause, resume, trigger,
                        code map: show, where, uses, outline, map
-Commands (hooks):      hook-precompact, hook-guard, hook-session, compact-summary (mod)
+Commands (hooks):      hook-precompact, hook-stop, hook-guard, hook-session, compact-summary (mod)
 """
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.7.1"
+VERSION = "1.9.0"
 
 # ---- tunables (can be overridden with env vars of the same name) -----------------
 CTX_DIR = ".ctx"
@@ -755,6 +755,71 @@ def hook_precompact(args: list[str]) -> int:
     return 0
 
 
+# ---- session note (Stop): a new chat sees what earlier chats did, without reading them -------
+def session_facts(tp: Path) -> tuple[list[str], list[str], str]:
+    """Typed prompts, edited files and the last reply of one transcript (main thread only)."""
+    prompts, files, last = [], [], ""
+    with tp.open(errors="replace") as f:
+        for line in f:
+            if '"isSidechain":true' in line.replace(" ", ""):
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            m = d.get("message")
+            if not isinstance(m, dict) or d.get("isMeta"):
+                continue
+            c = m.get("content")
+            if d.get("type") == "user":
+                text = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict) and x.get("type") == "text")
+                if text.strip() and not text.lstrip().startswith(("<", "[last-token", "Caveat:")):
+                    prompts.append(one_line(text, 140))
+            elif d.get("type") == "assistant" and isinstance(c, list):
+                for x in c:
+                    if not isinstance(x, dict):
+                        continue
+                    if x.get("type") == "tool_use" and x.get("name") in ("Edit", "Write", "NotebookEdit", "MultiEdit"):
+                        fp = str((x.get("input") or {}).get("file_path") or (x.get("input") or {}).get("notebook_path") or "")
+                        if fp and fp not in files:
+                            files.append(fp)
+                    elif x.get("type") == "text" and x.get("text", "").strip():
+                        last = x["text"]
+    return prompts, files, last
+
+
+def hook_stop(args: list[str]) -> int:
+    """Stop hook: keep one note per session (prompts, edited files, last reply) + one index line."""
+    data = hook_input()
+    if paused(data) or is_spare(data.get("cwd") or "") or ("--global" in args and not global_turn(data.get("cwd"))):
+        return 0
+    tp = Path(data["transcript_path"]) if data.get("transcript_path") else None
+    if not tp or not tp.exists():
+        return 0
+    prompts, files, last = session_facts(tp)
+    if not files and len(prompts) < 2:
+        return 0  # nothing worth a line in every future session
+    root = resolve_root(data.get("cwd"))
+    eid = "S" + re.sub(r"[^0-9a-f]", "", tp.stem)[:6]
+    rel = f"{CTX_DIR}/archive/{eid}-session.md"
+    base = str(root) + "/"
+    short = [f[len(base):] if f.startswith(base) else f for f in files]
+    body = (f"# {eid} — session {tp.stem}\n_{time.strftime('%Y-%m-%d %H:%M')}_\n\n## Prompts\n"
+            + "\n".join(f"- {p}" for p in prompts[-12:]) + "\n\n## Files changed\n"
+            + ("\n".join(f"- {f}" for f in short[:40]) or "- none") + f"\n\n## Last reply\n{last.strip()[:1500]}\n")
+    (root / rel).write_text(body)
+    idx = ctx_dir(root) / "INDEX.md"
+    try:  # one line per session: replace this session's earlier line
+        keep = [l for l in idx.read_text().splitlines() if l.startswith("- ") and not l.startswith(f"- {eid} ·")]
+        idx.write_text("\n".join(keep) + "\n" if keep else "")
+    except OSError:
+        pass
+    files_s = ", ".join(Path(f).name for f in short[:6]) + (f" +{len(short) - 6}" if len(short) > 6 else "")
+    add_index_line(root, eid, prompts[0] if prompts else "session", shown(root, rel),
+                   f"{len(prompts)} prompts; files: {files_s or 'none'}; last: {prompts[-1] if prompts else ''}")
+    return 0
+
+
 # ---- deterministic compaction (mod `session.compact`: no summarizer call) --------------
 SUM_PROMPT_CHARS = 4000   # latest user prompt is kept verbatim up to this size
 SUM_OLD_PROMPTS = 6       # earlier prompts of the segment kept (each cut to 700 chars)
@@ -1319,7 +1384,7 @@ CODE_EXT = {".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", 
 CODE_SKIP = {".git", "node_modules", ".venv", "venv", "env", "__pycache__", "dist", "build", "target", ".ctx",
              ".next", "vendor", ".mypy_cache", ".pytest_cache", ".tox", "site-packages", ".cache", "coverage"}
 CODE_MAX_FILES, CODE_MAX_BYTES = 4000, 1_000_000
-CODEMAP_V = 2
+CODEMAP_V = 3
 SYM_RE = [  # (regex on a stripped line, kind) for non-Python files; group 1 = name
     (re.compile(r"(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)"), "func"),
     (re.compile(r"(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)"), "class"),
@@ -1485,6 +1550,25 @@ def re_symbols(text: str, ext: str = "") -> tuple[list, list]:
     return syms, sorted(set(imps))[:40]
 
 
+def file_purpose(text: str) -> str:
+    """First docstring/comment line of a file (its one-line purpose), ≤ 90 chars."""
+    for ln in text.splitlines()[:15]:
+        t = ln.strip()
+        if not t or t.startswith(("#!", "# -*-", "\"use ", "'use ", "<?", "<!DOCTYPE", "package ", "import ", "from ")):
+            continue
+        m = re.match(r'^(#+|//+|/\*+|\*+|--|;+|"""|\'\'\'|<!--)\s*', t)
+        if not m:
+            break  # first code line reached: no header comment
+        t = t[m.end():]
+        t = re.sub(r'(\*/|"""|\'\'\'|-->)\s*$', "", t).strip()
+        t = re.sub(r"^[\w.-]+\.\w+\s*[—:-]\s*", "", t)
+        if len(t) > 3 and re.search(r"[A-Za-zÀ-ž]{3}", t):
+            return t[:90]
+        if t:
+            break
+    return ""
+
+
 def file_entry(p: Path) -> dict:
     """Index entry of one file: mtime, size, line count, symbols, imports."""
     st = p.stat()
@@ -1493,6 +1577,7 @@ def file_entry(p: Path) -> dict:
         return e
     text = p.read_text(errors="replace")
     e["n"] = text.count("\n") + (0 if text.endswith("\n") or not text else 1)
+    e["d"] = file_purpose(text)
     try:
         ext = p.suffix.lower()
         e["syms"], e["imp"] = py_symbols(text) if ext in (".py", ".pyi") else re_symbols(text, ext)
@@ -1555,7 +1640,7 @@ def cmd_outline(args: list[str]) -> int:
             print(f"not found: {args[0]}")
             return 1
         e = file_entry(p)
-    print(f"{rel} · {e['n']} lines · {len(e['syms'])} symbols" + (f" · imports: {', '.join(e['imp'][:12])}" if e["imp"] else ""))
+    print(f"{rel} · {e['n']} lines · {len(e['syms'])} symbols" + (f" · {e['d']}" if e.get("d") else "") + (f" · imports: {', '.join(e['imp'][:12])}" if e["imp"] else ""))
     for name, kind, a, b, sig in e["syms"][:150]:
         print(f"  {a}-{b} {kind} {name}: {sig}")
     if len(e["syms"]) > 150:
@@ -1674,7 +1759,7 @@ def cmd_map(args: list[str]) -> int:
     for rel, e in rows[:80]:
         top = [s[0] for s in e["syms"] if "." not in s[0]]
         names = ", ".join(top[:8]) + (f" +{len(top) - 8}" if len(top) > 8 else "")
-        print(f"{rel} ({e['n']}): {names}")
+        print(f"{rel} ({e['n']}): {names}" + (f" — {e['d']}" if e.get("d") else ""))
     if len(rows) > 80:
         print(f"… {len(rows) - 80} more files: `map <subdir>`")
     return 0
@@ -1682,6 +1767,7 @@ def cmd_map(args: list[str]) -> int:
 
 # ---- audit: what the fixed base of every request is made of ---------------------------
 DESC_CAP = 250   # skill description cap applied by `audit --apply` (Claude Code default 1536)
+GLOBAL_DESC_CAP = 400  # user-level cap set by `global on`: keeps the trigger words, ~2K tokens off every request
 
 
 def base_parts(tp: Path) -> dict[str, Any]:
@@ -1789,9 +1875,10 @@ Context is kept small on purpose: older details are archived to disk, not lost.
 2. Subtask finished → `python3 .ctx/ctx.py note "<title>" "<one line with key values>" <<'EOF'` + details (decisions, file paths, open issues) + `EOF`.
 3. Need a detail you no longer see (earlier decision, finding, value) → check Rules/Decisions/Index below, then `python3 .ctx/ctx.py recall <keyword>` and read only the hit (Read offset/limit). Use it; do not paste it back.
 4. Big inputs: never read a whole big file; `grep -n` then Read with offset/limit.{delegate}
-   Find code without reading files: `python3 .ctx/ctx.py show <name>` (its code, numbered), `where <name>` (definition file:lines), `uses <name>` (callers), `outline <file>`, `map`.
+   Before opening code, use the code map (cheaper than Read): `python3 .ctx/ctx.py show <name>` (its code, numbered), `where <name>` (definition file:lines), `uses <name>` (callers), `outline <file>`, `map [dir]` (each file's purpose + symbols).
 5. Keep command output short (`-q`, `| tail -n 30`).
 6. Write tersely: no preamble, no restating the plan or tool output, no closing recap; batch independent tool calls in one message.
+   Final reply: answer first, ≤5 short lines or bullets unless asked for detail; no headings/tables for short answers; never echo code you just wrote or edited.
 ### Rules
 @.ctx/RULES.md
 ### Decisions (latest wins)
@@ -1945,6 +2032,7 @@ def install_settings(root: Path, window: int, pct: int, lean: dict | None = None
         apply_trigger(s, window, pct)
     hooks = s.setdefault("hooks", {})
     merge_hook(hooks, "PreCompact", None, "hook-precompact")
+    merge_hook(hooks, "Stop", None, "hook-stop")
     merge_hook(hooks, "PreToolUse", "Read|Bash", "hook-guard")
     install_lean(s, lean)
     f.write_text(json.dumps(s, indent=2) + "\n")
@@ -2057,9 +2145,10 @@ Context is kept small on purpose: older details are archived to disk, not lost. 
 3. Need a detail you no longer see → check Rules/Decisions/Index below, then `LT recall <keyword>`
    and read only the hit (Read offset/limit).
 4. Never read a whole big file: `grep -n`, then Read with offset/limit.
-   Find code without reading files: `LT show <name>` (its code, numbered), `where <name>` (definition file:lines), `uses <name>` (callers), `outline <file>`, `map`.
+   Before opening code, use the code map (cheaper than Read): `LT show <name>` (its code, numbered), `where <name>` (definition file:lines), `uses <name>` (callers), `outline <file>`, `map [dir]` (each file's purpose + symbols).
 5. Keep command output short (`-q`, `| tail -n 30`).
 6. Write tersely: no preamble, no restating the plan or tool output, no closing recap; batch independent tool calls in one message.
+   Final reply: answer first, ≤5 short lines or bullets unless asked for detail; no headings/tables for short answers; never echo code you just wrote or edited.
 ### Rules
 {rules}
 ### Decisions (latest wins)
@@ -2068,7 +2157,7 @@ Context is kept small on purpose: older details are archived to disk, not lost. 
 {index}
 """
 GLOBAL_HOOKS = (("SessionStart", None, "hook-session"), ("PreCompact", None, "hook-precompact"),
-                ("PreToolUse", "Read|Bash", "hook-guard"))
+                ("Stop", None, "hook-stop"), ("PreToolUse", "Read|Bash", "hook-guard"))
 
 
 # Throwaway folders global mode never keeps memory for (colon list; tests set it empty).
@@ -2421,7 +2510,8 @@ def cmd_global(args: list[str]) -> int:
             flag["prev"] = {"autoCompactWindow": s.get("autoCompactWindow"),
                             "pct": env.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"),
                             "models": {m: (s.get("modelSettings") or {}).get(m, {}).get("autoCompactWindow")
-                                       for m in LONG_MODELS}}
+                                       for m in LONG_MODELS},
+                            "descCap": s.get("skillListingMaxDescChars")}
         elif "models" not in (flag["prev"] or {}):  # flag from <0.7: those per-model windows were ours
             flag["prev"] = {**(flag["prev"] or {}), "models": {m: None for m in LONG_MODELS}}
         base = measure_base_global() or FALLBACK_BASE
@@ -2429,6 +2519,8 @@ def cmd_global(args: list[str]) -> int:
         window = long_window(base, pct)
         tuned = tune_windows(base, pct)
         apply_trigger(s, window, pct, tuned)
+        if (flag["prev"] or {}).get("descCap") is None:  # never override a cap the user chose
+            s["skillListingMaxDescChars"] = GLOBAL_DESC_CAP
         flag["tuned"] = sorted(tuned)
         for event, matcher, sub in GLOBAL_HOOKS:
             g: dict = {"hooks": [global_hook_entry(sub)]}
@@ -2441,6 +2533,8 @@ def cmd_global(args: list[str]) -> int:
                f"re-tuned daily")
     else:
         if "prev" in flag:  # a second `off` has nothing left to restore: leave the settings alone
+            if (flag["prev"] or {}).get("descCap") is None and s.get("skillListingMaxDescChars") == GLOBAL_DESC_CAP:
+                s.pop("skillListingMaxDescChars", None)
             restore_trigger(s, {**(flag.pop("prev") or {}), "tuned": flag.pop("tuned", [])})
         flag["enabled"] = False
         msg = "global mode off (project installs keep working; store kept)"
@@ -2554,18 +2648,81 @@ def fmt_tok(n: int) -> str:
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{round(n / 1e3)}K" if n >= 1e3 else str(n)
 
 
-NEW_CHAT_MIN_EXTRA = 50_000   # context above the fresh-chat size before suggesting a new chat
-NEW_CHAT_MIN_RATIO = 1.6      # ...and at least this many times the fresh-chat size
+NEW_CHAT_TASK_REQS = 4         # requests per task when the session has no finished task to learn from
+NEW_CHAT_WRITE_SHARE = 0.45    # share of a fresh chat's first request that is a cache write (measured: 28K of 63K)
+NEW_CHAT_SAFETY = 1.5          # a fresh chat also re-reads some files: count its start-up write 1.5x
+NEW_CHAT_MIN_PCT = 25          # smaller gains are not worth losing the chat's detail
+
+
+def prompt_lines(tp: Path) -> list[int]:
+    """Transcript lines of every prompt the person typed (not tool results, not injected meta text)."""
+    out = []
+    for i, line in enumerate(tp.read_text(errors="replace").splitlines()):
+        if '"type":"user"' not in line.replace(" ", "") or '"tool_result"' in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m = d.get("message") or {}
+        if d.get("isSidechain") or d.get("isMeta") or not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        text = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+        if text.strip() and not text.lstrip().startswith(("<command-", "<local-command", "<system-reminder", "<task-notification")):
+            out.append(i)
+    return out
+
+
+def first_write(tp: Path, base: int) -> int:
+    """Cache-write tokens of the session's first main request (what a fresh chat pays up front)."""
+    for line in tp.read_text(errors="replace").splitlines():
+        if '"usage"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        m = d.get("message")
+        if d.get("type") == "assistant" and not d.get("isSidechain") and isinstance(m, dict) and m.get("usage"):
+            w = int(m["usage"].get("cache_creation_input_tokens") or 0)
+            return w if w > 0 else round(base * NEW_CHAT_WRITE_SHARE)
+    return round(base * NEW_CHAT_WRITE_SHARE)
+
+
+def last_prompt_line(tp: Path) -> int:
+    """Transcript line of the latest prompt the person typed (not a tool result); -1 if none."""
+    lines = prompt_lines(tp)
+    return lines[-1] if lines else -1
+
+
+def task_reqs(reqs: list[tuple[int, int]], prompts: list[int]) -> float:
+    """Median main requests per finished task of this session (default when none finished yet)."""
+    counts = [sum(1 for r in reqs if a < r[0] < b) for a, b in zip(prompts, prompts[1:])]
+    counts = sorted(c for c in counts if c > 0)
+    return float(counts[len(counts) // 2]) if counts else float(NEW_CHAT_TASK_REQS)
 
 
 def new_chat_hint(tp: Path | None) -> dict:
-    """How much cheaper each request of a new chat would be: {ctx, base, pct}; pct 0 = keep going here."""
+    """Is a fresh chat cheaper for the next task while the cache is warm? {ctx, base, pct}; pct 0 = keep going here.
+    Keep going: every request re-reads the carried context (cache read). Fresh chat: one start-up cache write.
+    (A cold cache is handled by the mod's cold digest, so it is not counted here.)"""
     reqs = session_requests(tp)[0] if tp and tp.exists() else []
     if not reqs:
         return {"ctx": 0, "base": 0, "pct": 0}
-    base, ctx = reqs[0][1], reqs[-1][1]
-    big = base > 0 and ctx - base >= NEW_CHAT_MIN_EXTRA and ctx >= NEW_CHAT_MIN_RATIO * base
-    return {"ctx": ctx, "base": base, "pct": round(100 * (1 - base / ctx)) if big else 0}
+    prompts = prompt_lines(tp)
+    start = prompts[-1] if prompts else -1  # context carried INTO the current task, not what this task itself read
+    turn = [r for r in reqs if r[0] > start]
+    base, ctx = reqs[0][1], (turn[0][1] if turn else reqs[-1][1])
+    if start < 0 or reqs[0][0] > start:  # still the first task of the session: a new chat would cost the same
+        return {"ctx": reqs[-1][1], "base": base, "pct": 0}
+    n = task_reqs(reqs, prompts)
+    cr, cw = QUOTA_W["cache_read"], QUOTA_W["cache_write"]
+    keep = n * ctx * cr
+    fresh = NEW_CHAT_SAFETY * first_write(tp, base) * (cw - cr) + n * base * cr
+    pct = round(100 * (1 - fresh / keep)) if keep > fresh and ctx > base else 0
+    pct = pct if pct >= NEW_CHAT_MIN_PCT else 0
+    return {"ctx": ctx, "base": base, "pct": pct, "reqs": n}
 
 
 def cmd_panel(args: list[str]) -> int:
@@ -2589,7 +2746,7 @@ def cmd_panel(args: list[str]) -> int:
 
 COMMANDS = {"init": cmd_init, "note": cmd_note, "decide": cmd_decide, "rule": cmd_rule,
             "recall": cmd_recall, "pause": cmd_pause, "resume": lambda a: cmd_pause(a, on=False), "trigger": cmd_trigger, "check": cmd_check, "doctor": cmd_doctor, "status": cmd_status, "audit": cmd_audit,
-            "savings": cmd_savings, "panel": cmd_panel, "tune": cmd_tune, "self-update": cmd_self_update, "global": cmd_global, "hook-session": hook_session, "compact-summary": cmd_compact_summary, "mod": cmd_mod, "hook-precompact": hook_precompact, "hook-guard": hook_guard,
+            "savings": cmd_savings, "panel": cmd_panel, "tune": cmd_tune, "self-update": cmd_self_update, "global": cmd_global, "hook-session": hook_session, "compact-summary": cmd_compact_summary, "mod": cmd_mod, "hook-precompact": hook_precompact, "hook-stop": hook_stop, "hook-guard": hook_guard,
             "outline": cmd_outline, "show": cmd_show, "where": cmd_where, "uses": cmd_uses, "map": cmd_map}
 
 

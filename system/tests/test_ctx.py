@@ -388,7 +388,8 @@ class NewChatHintTest(unittest.TestCase):
     def _tp(self, sizes):
         d = Path(tempfile.mkdtemp())
         tp = d / "s.jsonl"
-        rows = [{"type": "assistant", "message": {"id": f"m{i}", "model": "claude-opus-5-5",
+        rows = [{"type": "user", "message": {"role": "user", "content": "next task"}} if s == "P" else
+                {"type": "assistant", "message": {"id": f"m{i}", "model": "claude-opus-5-5",
                  "usage": {"input_tokens": 0, "cache_read_input_tokens": s, "cache_creation_input_tokens": 0, "output_tokens": 1}}}
                 for i, s in enumerate(sizes)]
         tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
@@ -397,8 +398,42 @@ class NewChatHintTest(unittest.TestCase):
     def test_small_chat_keeps_going(self):
         self.assertEqual(ctx.new_chat_hint(self._tp([70000, 90000]))["pct"], 0)
 
-    def test_big_chat_suggests_new(self):
-        self.assertEqual(ctx.new_chat_hint(self._tp([70000, 120000, 175000]))["pct"], 60)
+    def test_short_tasks_keep_going(self):
+        # warm cache: 2 requests re-reading +105K cost less than a fresh chat's start-up write
+        self.assertEqual(ctx.new_chat_hint(self._tp(["P", 70000, 120000, "P", 175000, 260000]))["pct"], 0)
+
+    def test_big_chat_long_tasks_suggest_new(self):
+        sizes = ["P", 70000] + [80000 + i * 1000 for i in range(29)] + ["P", 400000, 410000]
+        self.assertGreater(ctx.new_chat_hint(self._tp(sizes))["pct"], 50)
+
+    def test_first_task_never_suggests_new(self):
+        # reads inside the first task grow the context, but a new chat would need them too
+        self.assertEqual(ctx.new_chat_hint(self._tp(["P", 70000, 175000, 260000]))["pct"], 0)
 
     def test_no_transcript(self):
         self.assertEqual(ctx.new_chat_hint(None)["pct"], 0)
+
+
+class SessionNote(unittest.TestCase):
+    """Stop hook keeps one note + one index line per session."""
+
+    def test_one_line_per_session(self):
+        import io
+        d = Path(tempfile.mkdtemp()).resolve()
+        (d / ".ctx" / "archive").mkdir(parents=True)
+        (d / ".ctx" / "INDEX.md").write_text("- N001 · old · x · y\n")
+        tp = d / "abc123def.jsonl"
+        rows = [user("add login"), asst(tool("t1", "Edit", file_path=str(d / "auth.py"))),
+                asst({"type": "text", "text": "done"}), user("now tests")]
+        tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        inp = json.dumps({"transcript_path": str(tp), "cwd": str(d)})
+        with unittest.mock.patch.object(ctx, "resolve_root", return_value=d):
+            for _ in range(2):
+                with unittest.mock.patch("sys.stdin", io.StringIO(inp)):
+                    self.assertEqual(ctx.hook_stop([]), 0)
+        idx = (d / ".ctx" / "INDEX.md").read_text()
+        self.assertEqual(idx.count("- Sabc123 ·"), 1)
+        self.assertIn("N001", idx)
+        note = (d / ".ctx" / "archive" / "Sabc123-session.md").read_text()
+        self.assertIn("auth.py", note)
+        self.assertIn("now tests", note)
