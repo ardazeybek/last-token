@@ -1,6 +1,6 @@
 // Checks cold-cache pruning: stubs picked only after a cold gap, kept stable afterwards, recent turns whole.
 import { test, expect } from 'claude-code/testing'
-import { pruneBody, cacheLines, pruneQuota, applyCut, lastPrompt, hash } from './register'
+import { pruneBody, cacheLines, pruneQuota, applyCut, lastPrompt, promptHash, convKey } from './register'
 
 const C = { coldSeconds: 3630, pruneKeepTurns: 1, pruneMinChars: 100 }
 const big = 'x'.repeat(2000)
@@ -54,7 +54,7 @@ test('applyCut keeps the prompt behind the digest and refuses a changed history'
   const m = conv().messages.slice(0, 5)
   const n = lastPrompt(m)
   expect(n).toBe(4)
-  const cut = { n, head: hash(JSON.stringify(m[n].content)), digest: '[last-token compaction: d' }
+  const cut = { n, head: promptHash(m[n].content), digest: '[last-token compaction: d' }
   const out: any = applyCut(m, cut)
   expect(out.length).toBe(1)
   expect(out[0].content[0].text).toBe('[last-token compaction: d')
@@ -66,4 +66,19 @@ test('applyCut keeps the prompt behind the digest and refuses a changed history'
 
 test('lastPrompt is -1 while a tool result is pending', () => {
   expect(lastPrompt(conv().messages.slice(0, 3))).toBe(-1)
+})
+
+test('a moved cache_control marker or a string/block switch does not break the cut', () => {
+  const block = [{ type: 'text', text: 'yeni istek', cache_control: { type: 'ephemeral' } }]
+  expect(promptHash(block)).toBe(promptHash('yeni istek'))
+  expect(promptHash('baska')).not.toBe(promptHash('yeni istek'))
+})
+
+test('chats that open with the same instruction text keep their own state, stable over later requests', () => {
+  const rules = { role: 'user', content: [{ type: 'text', text: 'instructions '.repeat(500) }] }
+  const chat = (p: string) => [rules, { role: 'user', content: p }]
+  const reply = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] }
+  expect(convKey('aaaaaaaa-1', chat('one'))).not.toBe(convKey('bbbbbbbb-1', chat('one')))
+  expect(convKey('aaaaaaaa-1', chat('one'))).not.toBe(convKey('aaaaaaaa-1', chat('subagent task')))
+  expect(convKey('aaaaaaaa-1', [...chat('one'), reply, { role: 'user', content: 'next' }])).toBe(convKey('aaaaaaaa-1', chat('one')))
 })

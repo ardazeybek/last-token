@@ -30,6 +30,7 @@ otherwise. A turn that hits a network error or whose transcript stalls for 6 min
 | `resume.sh` | wraps `run.py`: after a rate-limit/network stop waits 20 min and resumes with the printed `--steps` |
 | `score.py` | scores a run (tokens, peak fill, rules R1–R10, recall, tests); `--table` prints markdown |
 | `quota_probe.py` / `usage_window.py` | spend one token type / sum all sessions' usage in a time window: fit the plan quota formula (RESEARCH.md) |
+| `thinking_probe.py` | 5 short turns on a real model: do history cuts/pruning hold with preserved thinking (Opus 5.6)? prints cache write/read + dropped thinking |
 | `usage.py` | real use: scans every saved transcript (main + subagents), splits last-token on/off; numbers only (quota share, cold re-writes, compactions, guard denials, code-map calls) |
 | `probes/probe_compaction.sh` | reproduces the Claude Code behaviours the design relies on |
 

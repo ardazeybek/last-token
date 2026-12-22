@@ -133,6 +133,16 @@ Consequences for last-token: saving cache *reads* is almost worthless; what cost
 (every compaction, every cache miss: idle > cache TTL, a changed system prompt/tool list) and output.
 Re-scored with this weight, bench r17 Opus k (1.31M cw) cost MORE quota than a (0.35M cw).
 
+## Opus 5.6 / Sonnet 5.6 (released 2026-12-21; checked 2026-12-22)
+- Prices equal 5.5: Opus $4 in, $8 1h cache write, $0.20 cache read, $20 out; Sonnet half of that. 1M context, default effort
+  `medium`. 1h write / read = 40× (our measured quota ratio: ~30×), so the levers and the trigger formula stay valid.
+- Plan-quota weight of 5.6 is assumed equal to 5.5 (same price), not measured.
+- Haiku 5.5 costs 5× more per token on requests over 100K prompt tokens. Whether plan quota follows is unknown.
+- Preserved thinking: a thinking block is tied to everything before it. The API doc says an edited history gets a 400 on 5.6;
+  in Claude Code 2.1.353 the API drops those blocks instead (`thinking_dropped`, `prefix_binding_mismatch`), 0 errors in our edited or
+  follow-up turns (`bench/thinking_probe.py`). A digest cut drops no thinking when it holds; stubbing tool outputs does.
+- Sources: platform.claude.com/docs (models/opus-5-6, pricing, preserved-thinking), code.claude.com/docs/en/model-config.
+
 ## Where the quota really goes, and the cache (measured 2026-11-21, 7 days of the author's transcripts)
 Quota-weighted (Haiku weights × API-price factor): main cache read 42 %, main cache write 26 %, subagents 24 %,
 output 8 %. Main cache write split: new content written once 59 %, re-write after a gap > TTL 18 %,

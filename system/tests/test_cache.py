@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -70,7 +71,7 @@ class Tune(unittest.TestCase):
         self.assertGreaterEqual(w * ctx.DEFAULT_PCT // 100, 72000 + ctx.TUNE_E[0])
 
     def test_200k_model_stays_native_when_cheaper(self):
-        self.assertIsNone(ctx.tuned_window({"g": [5000] * 40}, 72000, "claude-haiku-5-5"))
+        self.assertIsNone(ctx.tuned_window({"g": [5000] * 40}, 72000, "claude-haiku-4-5"))
 
     def test_apply_and_restore_remove_tuned_windows(self):
         s = {}
@@ -79,6 +80,18 @@ class Tune(unittest.TestCase):
         self.assertEqual(s["modelSettings"]["claude-opus-5-5"]["autoCompactWindow"], 230000)
         ctx.restore_trigger(s, {"models": {m: None for m in ctx.LONG_MODELS}, "tuned": ["claude-haiku-5-5"]})
         self.assertNotIn("modelSettings", s)
+
+    def test_window_set_by_the_user_is_kept(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(ctx, "LT_HOME", Path(d)):
+            m = "claude-opus-5-6"
+            s = {"modelSettings": {m: {"autoCompactWindow": 270000}}}
+            self.assertEqual(ctx.manual_windows(s), {})                  # nothing recorded: not known to be the user's
+            ctx.save_tuned({m: 270000}, {})
+            self.assertEqual(ctx.manual_windows(s), {})
+            s["modelSettings"][m]["autoCompactWindow"] = 400000          # /autocompact 400k
+            self.assertEqual(ctx.manual_windows(s), {m: 400000})
+            ctx.save_tuned({m: 400000}, {m: 400000})                     # tuning lands on it by chance: still the user's
+            self.assertEqual(ctx.manual_windows(s), {m: 400000})
 
 
 if __name__ == "__main__":

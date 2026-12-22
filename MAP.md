@@ -27,11 +27,11 @@
    digest is the only message. `summary` = engine summary + `--extra` block (costs +57 % quota).
    `tool.call(Agent)`: look-up subagents (`cheapAgents`) get `model: haiku` (`exploreModel`, "" = off). Lean base levers removed in 0.8.
    `http.fetch` (engine model requests): cold-cache pruning — first request after a gap > cache TTL stubs old
-   big tool outputs; stub ids in `$.store` per conversation, re-applied to every request (stable cached prefix).
+   big tool outputs; stub ids in `$.store` per conversation (`convKey` = session + messages before the first reply), re-applied to every request (stable cached prefix).
    `coldDigest` (1.5.0): after a cold gap with ≥80K chars of history, the request carries the ctx.py digest + the new
    prompt only (UI keeps everything); the cut is stored per conversation and re-applied while warm.
    `autoNewChat`: same cut on the first request of a new task while warm when `new_chat.pct` > 0 (a fresh chat inside this one; band says so, red line hidden).
-   Band above the prompt: green `Last Token Active −N% quota`, red new-chat line from the 2nd task on, when a fresh chat is ≥25 % cheaper for the next task with a warm cache (`new_chat_hint`: median requests/task × carried ctx × cache read vs 1.5 × first-request write); status line = off (the band says it).
+   Band above the prompt: green `Last Token Active −N% quota`, red new-chat line from the 2nd task on, when a fresh chat is ≥10 % cheaper for the next task with a warm cache (`new_chat_hint`: median requests/task × carried ctx × cache read vs 1.5 × a 5K digest write; 1.9.1, real use: old first-request cost never fired); status line = off (the band says it).
    `ui.render` folds only our digest rows (DIGEST_HEAD + `.ctx/archive/`). Paused session → native.
 7. Savings: `turn.complete` → `ctx.py panel --session` → `savings()` (native-only counterfactual) +
    `quota_report()` (QUOTA_W × MODEL_MUL, main + subagents) → `$.state` → "Quota savings" pane + status line (`/lt-savings`).
@@ -58,7 +58,11 @@
   `score.py` "quota %" column; test on Haiku low effort (`run.py --effort low`).
 - 1M-window models compact at ~967K by default; the user level sets `modelSettings.<model>.autoCompactWindow`
   per model from the user's own usage (`ctx.py tune`, re-run daily by `hook-session` in the background):
-  trigger = P + 1.5·sqrt(2·(cw/cr)·R·g) (P after-compaction size, R its re-write, g growth/call); Opus ≈ 184K. Never a top-level 200K in a project: it overrode Opus and compacted every ~100K.
+  a new model borrows its older sibling's profile (`family_profile`); trigger = P + 1.5·sqrt(2·(cw/cr)·R·g) (P after-compaction size, R its re-write, g growth/call); Opus ≈ 216K. P and R are read after the 2nd call:
+  tool/skill/agent lists (~40K) return only then. A window the user set with `/autocompact` is kept (`manual_windows`, `tune.json`). Never a top-level 200K in a project: it overrode Opus and compacted every ~100K.
+- Preserved thinking (Opus/Sonnet 5.6, Fable 5.2): thinking behind an edited history is invalid. Claude Code has the API drop it
+  (`input_transformations: thinking_dropped`), no 400. The cut's prompt fingerprint must ignore `cache_control` (`promptHash`), else
+  the cut is lost on the next request. Check a new model with `bench/thinking_probe.py`.
 - Never `effortLevel: low` by default: it made the model shallower (audit 2026-11-20).
 - Desktop starts in `~/.claude/spares/spare-*`: ctx.py and the mod skip it. Some desktop sessions have
   no `python3` on PATH: the mod retries `/usr/bin/python3`.
@@ -79,6 +83,7 @@
 - `$.session.surfaces()` is `[]` on desktop too: open the pane anyway (`ui.open` waits for a surface).
 - Desktop attaches its surface after `session.start`: the pane opens on the first `turn.complete` refresh that has one (once per session).
 - Global mode: `.ctx` paths in the protocol are absolute (`ctx_ref`), the `LT` alias carries `--at <folder>`.
+- SessionStart hook output over 10,000 chars is cut to a 2 KB preview: `global_core` stays ≤ `GLOBAL_CORE_MAX` (9000).
 - A plugin cannot compact by itself in practice: `$.session.compact()` is refused in headless/SDK (desktop)
   sessions and inside `prompt.submit`; from a timer it skips the plugin's own `session.compact` hook
   (→ paid summarizer). Hence pruning in `http.fetch`. The engine has its own `idleCompaction` (54 min,

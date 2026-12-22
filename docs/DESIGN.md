@@ -189,6 +189,15 @@ tool takes 1.5·E* (fewer compactions, less digest loss): Opus ~184K, Sonnet ~20
 `ctx.py tune` writes `modelSettings.<model>.autoCompactWindow` for every model the user ran, so whichever
 model is picked in a chat gets its own value; global mode re-tunes once a day in the background.
 
+Correction (2026-12-22): P and R were read on the first call after a compaction, but the tool, skill and agent lists
+(~40K in the desktop app) return with the second call. Read after the second call, Opus has P ≈ 86K, R ≈ 49K and
+compacts at ~216K instead of ~192K. Replaying 7 days of Opus chats (58 sessions, 7,551 calls; an estimate, not a
+benchmark) against a 192K trigger: 220K = +1 % quota, 320K = +11 % if nothing is read again; with 20K of files read
+again per compaction 220K = -1 %, 320K = +5 %; with 40K, -5 % and -3 %. ~220K is the safe middle.
+One case behind this: three compactions in under three minutes while a chat read a whole code base, with 23 of the 29
+files read again afterwards. A new model keeps its sibling's growth until it has 300 calls of its own.
+A window the user sets with `/autocompact` always wins: tuning notices the changed value and keeps it.
+
 ### 2.14 Code map (1.2.0, idea from graphify)
 graphify turns a repo into a knowledge graph (tree-sitter + networkx, ~110K lines, optional LLM pass) so an
 agent queries instead of grepping. The part that saves quota is small: knowing *where* a symbol lives and *which

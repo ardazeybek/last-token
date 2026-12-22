@@ -164,9 +164,12 @@ Another question? [Ask in Discussions](https://github.com/ardazeybek/last-token/
 python3 ~/.claude/last-token/ctx.py doctor          # check every part
 python3 ~/.claude/last-token/ctx.py audit           # what your fixed per-request context is made of
 python3 ~/.claude/last-token/ctx.py tune            # re-compute per-model compaction points now
+python3 ~/.claude/last-token/ctx.py tune --reset    # drop your own /autocompact values, go back to automatic
 python3 ~/.claude/last-token/ctx.py recall <word>   # find an archived detail
 python3 ~/.claude/last-token/ctx.py show <name>     # code map: one function's code (also where, uses, outline, map)
 ```
+
+Ready for Claude Opus 5.6 and Sonnet 5.6. Prefer another compaction point? Type `/autocompact 400k`: Last Token keeps your value.
 
 Per-project install instead of global: `./install.sh <project-dir>`. Developer quota pane:
 `{"panel": true}` in `~/.claude/last-token/mod.json`, then `/lt-savings`.

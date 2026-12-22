@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 # ---- tunables (can be overridden with env vars of the same name) -----------------
 CTX_DIR = ".ctx"
@@ -34,7 +34,8 @@ MIN_WORK = 100_000                 # conversation room the trigger must leave ab
 # Quota (docs/RESEARCH.md): cache reads are cheap, cache writes dear. With the no-LLM digest a compaction writes
 # only a few K, so 1M models compact once the work above the base reaches MIN_WORK (bench r19: −23 % quota).
 FALLBACK_BASE = 95_000             # assumed fixed base (system prompt + tools) when none measured
-LONG_MODELS = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2")  # 1M-context models (measured)
+LONG_MODELS = ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2")  # get a window before any use
+LONG_SINCE = {"opus": (4, 7), "sonnet": (5, 0), "haiku": (5, 5), "fable": (5, 0), "mythos": (5, 0)}  # 1M context by default from here on
 OLD_WINDOWS = (200_000,)           # windows older versions wrote at top level / into projects
 MAX_PCT = 95                       # never push the trigger past this
 BEGIN = "<!-- last-token:begin"
@@ -449,8 +450,9 @@ def savings(tp: Path, limit: int = NATIVE_LIMIT) -> dict:
 # ---- plan quota (what the 5-hour window really charges; docs/RESEARCH.md) ---------------
 # % of a Pro 5-hour window per Haiku token, measured 2026-11-21 (bench/quota_probe.py).
 QUOTA_W = {"input": 4.6e-6, "cache_write": 4.6e-6, "output": 5.0e-6, "cache_read": 0.15e-6}
-# Other models: assumed to scale with API price vs. Haiku (not measured; panel says "tahmini").
-MODEL_MUL = {"haiku": 1.0, "sonnet": 3.0, "opus": 5.0, "fable": 5.0}
+# Opus = 5: checked against real limits (docs/RESEARCH.md: 5-hour limit hits read 101–113 points). Opus 5.6 costs the
+# same as 5.5. Sonnet and Fable follow their API price vs. Opus (½ and 2×, 2026-12; not measured).
+MODEL_MUL = {"haiku": 1.0, "sonnet": 2.5, "opus": 5.0, "fable": 10.0, "mythos": 10.0}
 SUMMARY_OUT = 8_000  # output tokens of one summarizer (LLM) compaction
 
 
@@ -2153,7 +2155,7 @@ Context is kept small on purpose: older details are archived to disk, not lost. 
 {rules}
 ### Decisions (latest wins)
 {decisions}
-### Archive index (id · title · path · summary)
+### Archive index (id · title · file in {store}/archive/ · summary)
 {index}
 """
 GLOBAL_HOOKS = (("SessionStart", None, "hook-session"), ("PreCompact", None, "hook-precompact"),
@@ -2174,15 +2176,29 @@ def global_turn(cwd: str | None) -> bool:
     return global_enabled() and find_project(base) is None
 
 
+# Claude Code shows only a 2 KB preview of SessionStart output over 10,000 chars: stay below it.
+GLOBAL_CORE_MAX = int(os.environ.get("CTX_GLOBAL_CORE_MAX", 9000))
+
+
 def global_core(root: Path, real: Path) -> str:
-    """Protocol + rules, decisions and index of a store folder, paths made absolute."""
+    """Protocol + rules, decisions and index of a store folder, kept under GLOBAL_CORE_MAX chars."""
     d = ctx_dir(root)
     part = {}
     for key, name in (("rules", "RULES.md"), ("decisions", "DECISIONS.md"), ("index", "INDEX.md")):
         f = d / name
-        text = f.read_text().strip() if f.exists() else ""
-        part[key] = text.replace(f"{CTX_DIR}/archive/", f"{d}/archive/") or "(none yet)"
-    return GLOBAL_PROTOCOL.format(store=d, cmd=ctx_cmd(root, real), **part)
+        part[key] = f.read_text().strip() if f.exists() else ""
+    # index paths: archive folder is named once in the heading, each line keeps the file name only
+    lines = [re.sub(r" · (?:\S*/)?archive/(\S+\.md) · ", r" · \1 · ", l) for l in part["index"].splitlines()]
+    fmt = lambda idx: GLOBAL_PROTOCOL.format(store=d, cmd=ctx_cmd(root, real), **{
+        **{k: v or "(none yet)" for k, v in part.items()}, "index": "\n".join(idx) or "(none yet)"})
+    # too long: drop the oldest index lines first (still found by `LT recall`)
+    entries = [l for l in lines if not l.startswith("- (older entries")]
+    dropped = 0
+    while len(fmt(lines)) > GLOBAL_CORE_MAX and entries:
+        entries.pop(0)
+        dropped += 1
+        lines = [f"- ({dropped} older entries: `LT recall <keyword>`)"] + entries
+    return fmt(lines)
 
 
 def hook_session(args: list[str]) -> int:
@@ -2288,6 +2304,7 @@ def restore_trigger(s: dict, prev: dict) -> None:
 # lowest at E* = sqrt(2·(cw/cr)·R·g). The curve is flat around E* (±50 % costs ~5 %), so we take 1.5·E*:
 # fewer compactions = less digest loss for almost no quota.
 TUNE_DAYS = 14
+TUNE_MIN_CALLS = 300             # growth is skewed: a new model's first calls alone gave a 450K window
 TUNE_BIAS = 1.5                  # E = 1.5·E* (quality side of a flat optimum)
 TUNE_E = (60_000, 300_000)       # bounds of the working room above P
 DIGEST_EST = 12_000              # context a digest adds over the fixed base
@@ -2305,22 +2322,40 @@ def usage_profile(days: int = TUNE_DAYS) -> dict:
     for f in root.glob("*/*.jsonl"):
         if re.match(r"-(tmp|var-tmp)-", f.parent.name) or f.stat().st_mtime < cutoff:
             continue
-        prev = None
+        prev, rebuilt = None, None
         for c in main_calls(f):
             if c.get("boundary"):
-                prev = None
+                prev, rebuilt = None, None
                 continue
             p = out.setdefault(c["model"], {"g": [], "R": [], "P": []})
             tot = c["cr"] + c["cw"] + c["inp"]
             if prev is None:
-                if c["after_compact"]:
-                    p["R"].append(c["cw"])
+                rebuilt = c["cw"] if c["after_compact"] else None
+            elif rebuilt is not None:
+                # tool, skill and agent lists return only with the 2nd call: P and R are complete after it
+                if c["ts"] - prev["ts"] < 3600 and c["model"] == prev["model"]:
+                    p["R"].append(rebuilt + c["cw"])
                     p["P"].append(tot)
+                rebuilt = None
             elif c["ts"] - prev["ts"] < 3600 and c["model"] == prev["model"]:
                 grow = tot - (prev["cr"] + prev["cw"] + prev["inp"])
                 if grow > 0:
                     p["g"].append(grow)
             prev = c
+    return out
+
+
+def family_profile(profile: dict, model: str) -> dict:
+    """The model's own profile; each measure still too thin (a new release) comes from its newest sibling that has it."""
+    family, version = model_version(model)
+    older = sorted((m for m in profile if m != model and model_version(m)[0] == family and model_version(m)[1] < version),
+                   key=lambda m: model_version(m)[1], reverse=True)
+    own = profile.get(model, {})
+    out = {k: list(own.get(k, [])) for k in ("g", "R", "P")}
+    for keys, enough in ((("g",), TUNE_MIN_CALLS), (("P", "R"), 5)):  # P and R are measured together: take them from one model
+        src = next((c for c in [own] + [profile[m] for m in older] if len(c.get(keys[0], [])) >= enough), None)
+        for k in keys if src else ():
+            out[k] = list(src.get(k, []))
     return out
 
 
@@ -2344,29 +2379,49 @@ def tuned_window(prof: dict, base: int, model: str, pct: int = DEFAULT_PCT) -> i
 def tune_windows(base: int, pct: int = DEFAULT_PCT, profile: dict | None = None) -> dict:
     """Tuned window per model: the known 1M models and every model the user ran lately (synthetic ids skipped)."""
     profile = usage_profile() if profile is None else profile
-    models = set(LONG_MODELS) | {m for m in profile if m.startswith("claude-") and len(profile[m]["g"]) >= 30}
-    return {m: tuned_window(profile.get(m, {}), base, m, pct) for m in sorted(models)}
+    models = set(LONG_MODELS) | {m for m in profile if m.startswith("claude-") and
+                                 (len(profile[m]["g"]) >= 30 or model_window(m) > 200_000)}
+    return {m: tuned_window(family_profile(profile, m), base, m, pct) for m in sorted(models)}
+
+
+def manual_windows(s: dict) -> dict:
+    """Windows the user chose with /autocompact: known from before, or no longer what tuning last wrote."""
+    last = read_settings(LT_HOME / "tune.json")
+    ours, known = last.get("windows") or {}, last.get("manual") or {}
+    now = {m: (v or {}).get("autoCompactWindow") for m, v in (s.get("modelSettings") or {}).items()}
+    return {m: w for m, w in now.items() if w and (m in known or (m in ours and w != ours[m]))}
+
+
+def save_tuned(tuned: dict, manual: dict) -> None:
+    """Remember what tuning wrote, so a later change by the user is recognised."""
+    LT_HOME.mkdir(parents=True, exist_ok=True)
+    (LT_HOME / "tune.json").write_text(json.dumps({"at": time.time(), "windows": tuned, "manual": manual}) + "\n")
 
 
 def cmd_tune(args: list[str]) -> int:
-    """tune [--dry]: per-model compaction windows from the last 14 days (user level; global mode re-runs it daily)."""
+    """tune [--dry] [--reset]: per-model compaction windows from the last 14 days (user level; global mode re-runs it
+    daily). A window set with /autocompact is kept; --reset gives those models back to tuning."""
     base = measure_base_global() or FALLBACK_BASE
     tuned = tune_windows(base)
+    s = load_settings(USER_SETTINGS)
+    manual = {} if "--reset" in args else manual_windows(s)
     for m, w in tuned.items():
-        print(f"{m}: " + (f"window {w:,} → compacts at ~{w * DEFAULT_PCT // 100:,}" if w else "native (cheaper)"))
+        if m not in manual:
+            print(f"{m}: " + (f"window {w:,} → compacts at ~{w * DEFAULT_PCT // 100:,}" if w else "native (cheaper)"))
+    for m, w in manual.items():
+        print(f"{m}: window {w:,} (your /autocompact choice, kept; `tune --reset` = automatic)")
     if "--dry" in args:
         return 0
-    s = load_settings(USER_SETTINGS)
     if USER_SETTINGS.exists():
         shutil.copy(USER_SETTINGS, USER_SETTINGS.with_name("settings.json.bak-ctx-tune"))
-    apply_trigger(s, long_window(base), DEFAULT_PCT, tuned)
+    apply_trigger(s, long_window(base), DEFAULT_PCT, {**tuned, **manual})
     USER_SETTINGS.write_text(json.dumps(s, indent=2) + "\n")
     LT_HOME.mkdir(parents=True, exist_ok=True)
     flag = read_settings(GLOBAL_FLAG)
     if flag.get("enabled"):
         flag["tuned"] = sorted(tuned)
         GLOBAL_FLAG.write_text(json.dumps(flag, indent=2) + "\n")
-    (LT_HOME / "tune.json").write_text(json.dumps({"at": time.time(), "windows": tuned}) + "\n")
+    save_tuned(tuned, manual)
     return 0
 
 
@@ -2376,7 +2431,7 @@ def retune_daily() -> None:
         stamp = LT_HOME / "tune.json"
         if time.time() - float(read_settings(stamp).get("at") or 0) < 86400 or not (LT_HOME / "ctx.py").exists():
             return
-        stamp.write_text(json.dumps({"at": time.time(), "running": True}) + "\n")  # no second start meanwhile
+        stamp.write_text(json.dumps({**read_settings(stamp), "at": time.time(), "running": True}) + "\n")  # no second start meanwhile
         import subprocess
         subprocess.Popen([sys.executable, str(LT_HOME / "ctx.py"), "tune"], stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
@@ -2518,7 +2573,9 @@ def cmd_global(args: list[str]) -> int:
         pct = DEFAULT_PCT
         window = long_window(base, pct)
         tuned = tune_windows(base, pct)
-        apply_trigger(s, window, pct, tuned)
+        manual = manual_windows(s)
+        apply_trigger(s, window, pct, {**tuned, **manual})
+        save_tuned(tuned, manual)
         if (flag["prev"] or {}).get("descCap") is None:  # never override a cap the user chose
             s["skillListingMaxDescChars"] = GLOBAL_DESC_CAP
         flag["tuned"] = sorted(tuned)
@@ -2528,14 +2585,16 @@ def cmd_global(args: list[str]) -> int:
                 g["matcher"] = matcher
             hooks.setdefault(event, []).append(g)
         flag.update({"enabled": True, "version": VERSION, "base": base, "pct": pct})
-        per = ", ".join(f"{m} ~{w * pct // 100 // 1000}K" if w else f"{m} native" for m, w in tuned.items())
+        per = ", ".join(f"{m} ~{w * pct // 100 // 1000}K" if w else f"{m} native" for m, w in {**tuned, **manual}.items())
         msg = (f"global mode on: compaction per model (tuned to your usage, fixed base {base:,}): {per}; "
                f"re-tuned daily")
     else:
         if "prev" in flag:  # a second `off` has nothing left to restore: leave the settings alone
             if (flag["prev"] or {}).get("descCap") is None and s.get("skillListingMaxDescChars") == GLOBAL_DESC_CAP:
                 s.pop("skillListingMaxDescChars", None)
-            restore_trigger(s, {**(flag.pop("prev") or {}), "tuned": flag.pop("tuned", [])})
+            prev = flag.pop("prev") or {}
+            prev["models"] = {**(prev.get("models") or {}), **manual_windows(s)}  # the user's own choice outlives us
+            restore_trigger(s, {**prev, "tuned": flag.pop("tuned", [])})
         flag["enabled"] = False
         msg = "global mode off (project installs keep working; store kept)"
     if not hooks:
@@ -2584,9 +2643,16 @@ def has_hook(s: dict, sub: str) -> bool:
                for h in g.get("hooks", []))
 
 
+def model_version(model: str | None) -> tuple[str, tuple[int, int]]:
+    """(family, (major, minor)) of a model id, e.g. claude-opus-5-6 → ("opus", (5, 6)); ("", (0, 0)) when unknown."""
+    m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?!\d)", model or "")
+    return (m[1], (int(m[2]), int(m[3] or 0))) if m else ("", (0, 0))
+
+
 def model_window(model: str | None) -> int:
-    """Context window of a model (1M for the measured long-context ones, else 200K)."""
-    return 1_000_000 if model and any(model.startswith(m) for m in LONG_MODELS) else 200_000
+    """Context window of a model: 1M from the version its family switched (newer versions included), else 200K."""
+    family, version = model_version(model)
+    return 1_000_000 if family in LONG_SINCE and version >= LONG_SINCE[family] else 200_000
 
 
 def effective_trigger(real: Path, model: str | None = None) -> tuple[int, int]:
@@ -2649,9 +2715,9 @@ def fmt_tok(n: int) -> str:
 
 
 NEW_CHAT_TASK_REQS = 4         # requests per task when the session has no finished task to learn from
-NEW_CHAT_WRITE_SHARE = 0.45    # share of a fresh chat's first request that is a cache write (measured: 28K of 63K)
-NEW_CHAT_SAFETY = 1.5          # a fresh chat also re-reads some files: count its start-up write 1.5x
-NEW_CHAT_MIN_PCT = 25          # smaller gains are not worth losing the chat's detail
+NEW_CHAT_DIGEST = 5_000        # tokens the mod's in-chat cut writes (digest + prompt); tools + system stay cached
+NEW_CHAT_SAFETY = 1.5          # the cut also re-reads some files: count its write 1.5x
+NEW_CHAT_MIN_PCT = 10          # smaller gains are not worth losing the chat's detail
 
 
 def prompt_lines(tp: Path) -> list[int]:
@@ -2674,22 +2740,6 @@ def prompt_lines(tp: Path) -> list[int]:
     return out
 
 
-def first_write(tp: Path, base: int) -> int:
-    """Cache-write tokens of the session's first main request (what a fresh chat pays up front)."""
-    for line in tp.read_text(errors="replace").splitlines():
-        if '"usage"' not in line:
-            continue
-        try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        m = d.get("message")
-        if d.get("type") == "assistant" and not d.get("isSidechain") and isinstance(m, dict) and m.get("usage"):
-            w = int(m["usage"].get("cache_creation_input_tokens") or 0)
-            return w if w > 0 else round(base * NEW_CHAT_WRITE_SHARE)
-    return round(base * NEW_CHAT_WRITE_SHARE)
-
-
 def last_prompt_line(tp: Path) -> int:
     """Transcript line of the latest prompt the person typed (not a tool result); -1 if none."""
     lines = prompt_lines(tp)
@@ -2705,7 +2755,8 @@ def task_reqs(reqs: list[tuple[int, int]], prompts: list[int]) -> float:
 
 def new_chat_hint(tp: Path | None) -> dict:
     """Is a fresh chat cheaper for the next task while the cache is warm? {ctx, base, pct}; pct 0 = keep going here.
-    Keep going: every request re-reads the carried context (cache read). Fresh chat: one start-up cache write.
+    Keep going: every request re-reads the carried context (cache read). Fresh start (the mod's in-chat cut):
+    one digest write; tools + system prompt stay cached (real use 2026-12: the old first-request cost never fired).
     (A cold cache is handled by the mod's cold digest, so it is not counted here.)"""
     reqs = session_requests(tp)[0] if tp and tp.exists() else []
     if not reqs:
@@ -2719,10 +2770,66 @@ def new_chat_hint(tp: Path | None) -> dict:
     n = task_reqs(reqs, prompts)
     cr, cw = QUOTA_W["cache_read"], QUOTA_W["cache_write"]
     keep = n * ctx * cr
-    fresh = NEW_CHAT_SAFETY * first_write(tp, base) * (cw - cr) + n * base * cr
+    fresh = NEW_CHAT_SAFETY * NEW_CHAT_DIGEST * (cw - cr) + n * (base + NEW_CHAT_DIGEST) * cr
     pct = round(100 * (1 - fresh / keep)) if keep > fresh and ctx > base else 0
     pct = pct if pct >= NEW_CHAT_MIN_PCT else 0
     return {"ctx": ctx, "base": base, "pct": pct, "reqs": n}
+
+
+# ---- weekly ledger + money (band: this chat / this week / $) ---------------------------------
+# A full weekly limit ≈ 830 points of QUOTA_W (Pro: weekly limit hit 2026-12-17 after 829 points since its
+# reset; 5-hour limit hits read 101–113). Price: LT_PLAN_USD per 4 weeks of full weekly limits.
+WEEK_PTS = float(os.environ.get("LT_WEEK_PTS", 830))
+PLAN_USD = float(os.environ.get("LT_PLAN_USD", 20))
+WEEK_S = 7 * 86400
+
+
+def ledger_path() -> Path:
+    """Per-session saved quota of every session (global, all projects)."""
+    return Path.home() / ".claude" / "last-token" / "ledger.json"
+
+
+def usd(pts: float) -> float:
+    """Dollar value of quota points at the plan price."""
+    return pts / WEEK_PTS * PLAN_USD / 4
+
+
+def ledger_update(sid: str, saved: float, ts: float | None = None) -> dict:
+    """Record one session's saved points; return this week's (rolling 7 days) totals."""
+    p, now = ledger_path(), time.time()
+    try:
+        led = json.loads(p.read_text())
+    except (OSError, ValueError):
+        led = {}
+    if sid:
+        led[sid] = {"ts": ts or now, "saved": round(saved, 3)}
+    led = {k: v for k, v in led.items() if now - v.get("ts", 0) < 5 * WEEK_S}
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(led))
+        tmp.replace(p)
+    except OSError:
+        pass
+    week = sum(v["saved"] for v in led.values() if now - v.get("ts", 0) < WEEK_S)
+    return {"week_saved": round(week, 3), "week_pct": round(100 * week / WEEK_PTS, 1), "week_usd": round(usd(week), 2)}
+
+
+def cmd_ledger(args: list[str]) -> int:
+    """ledger [--backfill]: this week's saved quota; --backfill scans the last 7 days of transcripts."""
+    if "--backfill" in args:
+        cut = time.time() - WEEK_S
+        for tp in (Path.home() / ".claude" / "projects").glob("*/*.jsonl"):
+            if tp.stat().st_mtime < cut:
+                continue
+            try:
+                sv = savings(tp)
+                sv["_idle_pre"] = cache_report(tp).pop("_idle_pre", 0)
+                ledger_update(tp.stem, quota_report(tp, sv)["quota_saved"], tp.stat().st_mtime)
+            except Exception:  # one broken transcript must not stop the rest
+                continue
+    print(json.dumps(ledger_update("", 0)))
+    return 0
 
 
 def cmd_panel(args: list[str]) -> int:
@@ -2739,14 +2846,15 @@ def cmd_panel(args: list[str]) -> int:
     q = quota_report(tp, sv) if sv else {"quota": 0, "quota_sub": 0, "quota_saved": 0, "quota_pct": 0, "model": "", "measured": True}
     sv = {k: v for k, v in sv.items() if not k.startswith("_")} or {"requests": 0, "sent": 0, "saved": 0, "compactions": 0,
                                                                    "deterministic": 0, "context": 0, "pct": 0}
-    out = {**sv, **q, "cache": cache, "new_chat": new_chat_hint(tp), **health(real, tp)}
+    money = {"quota_usd": round(usd(q.get("quota_saved", 0)), 2), **ledger_update(sid if sv else "", q.get("quota_saved", 0))}
+    out = {**sv, **q, **money, "cache": cache, "new_chat": new_chat_hint(tp), **health(real, tp)}
     print(json.dumps(out, ensure_ascii=False))
     return 0
 
 
 COMMANDS = {"init": cmd_init, "note": cmd_note, "decide": cmd_decide, "rule": cmd_rule,
             "recall": cmd_recall, "pause": cmd_pause, "resume": lambda a: cmd_pause(a, on=False), "trigger": cmd_trigger, "check": cmd_check, "doctor": cmd_doctor, "status": cmd_status, "audit": cmd_audit,
-            "savings": cmd_savings, "panel": cmd_panel, "tune": cmd_tune, "self-update": cmd_self_update, "global": cmd_global, "hook-session": hook_session, "compact-summary": cmd_compact_summary, "mod": cmd_mod, "hook-precompact": hook_precompact, "hook-stop": hook_stop, "hook-guard": hook_guard,
+            "savings": cmd_savings, "panel": cmd_panel, "ledger": cmd_ledger, "tune": cmd_tune, "self-update": cmd_self_update, "global": cmd_global, "hook-session": hook_session, "compact-summary": cmd_compact_summary, "mod": cmd_mod, "hook-precompact": hook_precompact, "hook-stop": hook_stop, "hook-guard": hook_guard,
             "outline": cmd_outline, "show": cmd_show, "where": cmd_where, "uses": cmd_uses, "map": cmd_map}
 
 

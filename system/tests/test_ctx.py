@@ -242,6 +242,18 @@ class GlobalMode(unittest.TestCase):
         self.assertIn("--at", out)
         self.assertEqual(self.run_hook(ctx.hook_session, {"cwd": str(self.proj)}, "--global"), "")
 
+    def test_session_hook_stays_under_preview_limit(self):
+        # Claude Code cuts SessionStart output over 10,000 chars to a 2 KB preview
+        self.quiet(ctx.cmd_global, ["on"])
+        root = ctx.resolve_root(self.plain)
+        for i in range(ctx.MAX_INDEX):
+            ctx.add_index_line(root, f"N{i:03}", "title " * 10, ctx.shown(root, f".ctx/archive/N{i:03}-x.md"), "word " * 60)
+        out = self.run_hook(ctx.hook_session, {"cwd": str(self.plain)}, "--global")
+        self.assertLessEqual(len(out), ctx.GLOBAL_CORE_MAX + 1)
+        self.assertIn(f"N{ctx.MAX_INDEX - 1:03}-x.md · ", out)       # newest kept, file name only
+        self.assertNotIn(f"archive/N{ctx.MAX_INDEX - 1:03}", out)    # no repeated archive path
+        self.assertIn("older entries: `LT recall", out)               # oldest dropped, still findable
+
     def test_global_guard_steps_aside_in_projects(self):
         self.quiet(ctx.cmd_global, ["on"])
         big = self.proj / "big.txt"
@@ -251,6 +263,35 @@ class GlobalMode(unittest.TestCase):
         self.assertIn("deny", self.run_hook(ctx.hook_guard, data))              # the project's own hook
         data["cwd"] = str(self.plain)
         self.assertIn("deny", self.run_hook(ctx.hook_guard, data, "--global"))  # outside projects: global guards
+
+    def test_new_model_is_tuned_from_its_family(self):
+        old = {"g": [3000.0] * 400, "R": [40000] * 6, "P": [90000] * 6}
+        prof = {"claude-opus-5-5": old, "claude-opus-5-6": {"g": [9000.0] * 2, "R": [], "P": []}}
+        w = ctx.tune_windows(70_000, profile=prof)
+        self.assertEqual(w["claude-opus-5-6"], w["claude-opus-5-5"])          # too few own calls: the older sibling's profile
+        prof["claude-opus-5-6"]["g"] = [9000.0] * 60
+        self.assertEqual(ctx.tune_windows(70_000, profile=prof)["claude-opus-5-6"], w["claude-opus-5-5"])  # one busy chat is no profile
+        prof["claude-opus-5-6"]["g"] = [9000.0] * 400
+        self.assertGreater(ctx.tune_windows(70_000, profile=prof)["claude-opus-5-6"], w["claude-opus-5-5"])  # own growth counts
+        self.assertIn("claude-opus-6", ctx.tune_windows(70_000, profile={**prof, "claude-opus-6": {"g": [1.0], "R": [], "P": []}}))
+
+    def test_profile_counts_the_lists_that_return_on_the_second_call(self):
+        folder = Path(self.tmp.name) / "tune" / "proj"
+        folder.mkdir(parents=True)
+        (folder / "s.jsonl").write_text("{}\n")
+        call = lambda ts, cr, cw, after=False: {"ts": ts, "cr": cr, "cw": cw, "inp": 0, "model": "claude-opus-5-6",
+                                                "after_compact": after}
+        calls = [call(0, 40_000, 18_000, True), call(9, 58_000, 40_000), call(20, 98_000, 2_000)]
+        with unittest.mock.patch.object(ctx, "TUNE_PROJECTS", folder.parent), \
+                unittest.mock.patch.object(ctx, "main_calls", lambda f: calls):
+            p = ctx.usage_profile()["claude-opus-5-6"]
+        self.assertEqual((p["P"], p["R"], p["g"]), ([98_000], [58_000], [2_000]))
+
+    def test_model_windows(self):
+        for m in ("claude-opus-5-6", "claude-sonnet-5", "claude-opus-4-8", "claude-haiku-5-5", "claude-opus-6"):
+            self.assertEqual(ctx.model_window(m), 1_000_000, m)
+        for m in ("claude-haiku-4-5-20251001", "claude-opus-4-6", "claude-sonnet-4-6", "", None):
+            self.assertEqual(ctx.model_window(m), 200_000, m)
 
     def test_health(self):
         self.quiet(ctx.cmd_global, ["on"])
@@ -405,6 +446,11 @@ class NewChatHintTest(unittest.TestCase):
     def test_big_chat_long_tasks_suggest_new(self):
         sizes = ["P", 70000] + [80000 + i * 1000 for i in range(29)] + ["P", 400000, 410000]
         self.assertGreater(ctx.new_chat_hint(self._tp(sizes))["pct"], 50)
+
+    def test_moderate_carry_cut_pays(self):
+        # in-chat cut writes only a ~5K digest: +40K carried over 15-request tasks already pays back
+        sizes = ["P", 70000] + [70000 + i * 2500 for i in range(15)] + ["P", 110000]
+        self.assertGreater(ctx.new_chat_hint(self._tp(sizes))["pct"], 10)
 
     def test_first_task_never_suggests_new(self):
         # reads inside the first task grow the context, but a new chat would need them too

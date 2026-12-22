@@ -49,7 +49,7 @@ they saved almost nothing (they only cut cache *reads*, ~1/30 of a cache write).
    and the outputs cold pruning dropped, from `ctx.py panel` (`quota_report`). Haiku weights are
    measured; other models are scaled by API price (marked as estimate). Refreshed on `turn.complete`, no timer.
    Band above the prompt (all users): green "Last Token Active −N% quota" (`quota_pct`, vs. no system) and,
-   when `new_chat_hint` says a fresh chat is ≥25 % cheaper for the next task (warm cache: median requests per
+   when `new_chat_hint` says a fresh chat is ≥10 % cheaper for the next task (warm cache: median requests per
    task × carried context × cache read vs 1.5 × a fresh chat's first write), either `autoNewChat` (default) starts
    that task from the ctx.py digest in the request only (grey line says so), or, with it off, a red line asks the
    user to start a new chat. Status line: plain `Active −N%` (it cannot draw colours).

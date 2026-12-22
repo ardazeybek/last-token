@@ -11,6 +11,10 @@ export type Savings = {
   quota_sub: number     // ... of it by subagents
   quota_saved: number   // quota early compaction saved, same unit
   quota_pct: number     // quota_saved / (quota_saved + quota), %
+  quota_usd?: number    // quota_saved in dollars at the plan price
+  week_saved?: number   // saved points of every session in the last 7 days
+  week_pct?: number     // week_saved as % of a full weekly limit
+  week_usd?: number     // week_saved in dollars
   new_chat?: { ctx: number; base: number; pct: number; reqs?: number }  // per-request saving of a fresh chat (0 = keep going)
   model: string         // main-thread model
   measured: boolean     // false = weights scaled from Haiku by API price (not measured)

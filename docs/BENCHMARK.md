@@ -514,3 +514,22 @@ Off = same 1.9.0 system with `autoNewChat: false`. Quota %: off 3.33 / 3.84 (mea
 Quality equal (rules 98–100 %, recall and applied 100 %, all tests ok). The fixture peaks at ~63K context
 (32 % fill), below the size where a fresh chat pays, so the auto switch never fired: the gap is run noise.
 A long-task fixture is needed to measure it. Results: `results/r27-*.json`.
+
+### Real use 2026-12-07 — autoNewChat never fired (1.9.0) → 1.9.1
+48 sessions after 1.9.0: zero in-chat cuts. The hint priced the cut like a new chat (1.5 × first-request write, 26–70K),
+but the mod's cut keeps tools + system cached and writes only the ~5K digest. 1.9.1 prices it at 1.5 × 5K, min gain 10 %.
+Hindsight sim on 175 real sessions (plan quota weights): 172 cuts, ≈ −9.8 % quota (upper bound; avoided compactions not counted, quality not measured).
+
+### Real use 2026-12-11 — 145 sessions, LT on vs off (`bench/usage.py`)
+Opus quota per API call 344 → 186 (−46 %), mean context per call 293K → 103K, compactions per 1K calls 18.7 → 13.6.
+No parallel control: the off group is 11 Opus sessions before 2026-11-19 with 54 calls per prompt (now 10), so per-task
+numbers are not comparable. Remaining Opus quota with LT: cache read 47 %, cache write 43 % (cold rewrites after a > 1 h
+gap 12.6 %, post-compaction 4.7 %), output 9 %. Fixed base 77K ≈ 75 % of the mean context. Found: the global SessionStart
+block was 11.1K chars, over Claude Code's 10K hook limit, so only a 2 KB preview reached the model; now 8.3K (not
+measured by the bench, which runs in project mode).
+
+
+### Round 28 — Opus 5.6 support, regression check (Haiku, `--effort low`, one run)
+Quota 3.47 % against 3.57 / 3.43 for round 27 on the same settings: no change beyond run noise. Rules 100 %, late rules
+100 %, recall and applied 100 %, 235 tests ok, 6 compactions, no failed step. One run on Haiku: it shows nothing broke,
+not what Opus 5.6 saves. The later `tune` fix (DESIGN.md 2.13) is not covered. Result: `results/r28-new1.json`.

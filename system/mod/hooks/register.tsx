@@ -83,10 +83,24 @@ export function lastPrompt(msgs: any[]): number {
   return -1
 }
 
+// Hash of a prompt's content that survives re-serialisation: cache_control markers move between requests and
+// a plain string may come back as one text block.
+export function promptHash(content: unknown): string {
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content
+  return hash(JSON.stringify(blocks, (k, v) => (k === 'cache_control' ? undefined : v)))
+}
+
+// Store key of a conversation: session + everything before the first reply. Since Claude Code 2.1.354 the first message
+// opens with the instruction files, the same text in every chat, so its head alone made all chats share one state.
+export function convKey(sid: string, msgs: any[]): string {
+  const first = msgs.findIndex(m => m?.role === 'assistant')
+  return `prune:${sid.slice(0, 8)}:${hash(msgs.slice(0, first < 0 ? msgs.length : first).map(m => promptHash(m?.content ?? '')).join())}`
+}
+
 // Messages before index n replaced by one digest text block in front of message n; null = the cut no longer fits.
 export function applyCut(msgs: any[], cut: ColdCut): any[] | null {
   const m = msgs[cut.n]
-  if (!m || m.role !== 'user' || hash(JSON.stringify(m.content)) !== cut.head) return null
+  if (!m || m.role !== 'user' || promptHash(m.content) !== cut.head) return null
   const blocks = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content
   return [{ ...m, content: [{ type: 'text', text: cut.digest }, ...blocks] }, ...msgs.slice(cut.n + 1)]
 }
@@ -280,7 +294,7 @@ async function refresh($: any, c: Config): Promise<void> {
 // Quota points of tokens that a cold cache would have re-written (Haiku-measured weight × model factor).
 export function pruneQuota(tokens: number, model: string): number {
   const m = (model ?? '').toLowerCase()
-  const mul = m.includes('opus') || m.includes('fable') ? 5 : m.includes('sonnet') ? 3 : 1
+  const mul = /fable|mythos/.test(m) ? 10 : m.includes('opus') ? 5 : m.includes('sonnet') ? 2.5 : 1
   return tokens * 4.6e-6 * mul
 }
 
@@ -351,16 +365,17 @@ export const register: Register = on => {
     if (!c || !c.coldPrune) return next(e)
     const req = JSON.parse(init.body)
     if (!Array.isArray(req?.messages) || !req.messages.length) return next(e)
-    const key = `prune:${hash(JSON.stringify(req.messages[0]?.content ?? '').slice(0, 4000))}`
+    const key = convKey(await $.session.id(), req.messages)
     const st = ((await $.store.get(key)) as PruneState | undefined) ?? { t: 0, ids: [] }
     const now = await $.clock.now()
     // Cold digest: the whole context is re-written now anyway, so re-write a digest instead of the history.
     // Auto new chat: warm cache, first request of a new task, and ctx.py measured a fresh chat as cheaper.
     const cold = isCold(st, now, c.coldSeconds)
     const n0 = lastPrompt(req.messages)
-    const gain = !cold && c.autoNewChat && n0 > 0 && n0 === req.messages.length - 1 && n0 !== st.cut?.n
+    const newest = n0 > 0 && !req.messages.slice(n0 + 1).some((m: any) => m?.role !== 'system')  // only system notes may follow
+    const gain = !cold && c.autoNewChat && newest && n0 !== st.cut?.n
       ? ((await read($, savings))?.new_chat?.pct ?? 0) : 0
-    if (n0 > 0 && n0 === req.messages.length - 1 && gain === 0 && (await read($, switched))) await update($, switched, () => 0)
+    if (newest && gain === 0 && (await read($, switched))) await update($, switched, () => 0)
     if ((c.coldDigest && cold) || gain > 0) {
       const n = n0
       if (req.messages.length >= 3 && n > 0 && charsBefore(req.messages, n) >= c.coldDigestMinChars) {
@@ -370,7 +385,7 @@ export const register: Register = on => {
         }).catch(() => null)
         const digest = run?.exitCode === 0 ? String(run.stdout).trim() : ''
         if (digest.startsWith(DIGEST_HEAD)) {
-          st.cut = { n, head: hash(JSON.stringify(req.messages[n].content)), digest }
+          st.cut = { n, head: promptHash(req.messages[n].content), digest }
           st.ids = []
           if (!cold) await update($, switched, () => gain)
           await dbg($, c, `${cold ? 'cold' : 'fresh'} digest ${key}: ${n} messages → ${digest.length} chars`)
@@ -395,6 +410,9 @@ export const register: Register = on => {
       await update($, pruned, p => ({ outputs: p.outputs + r.added, tokens: p.tokens + r.tokens }))
       await dbg($, c, `cold prune ${key}: +${r.added} outputs, ~${r.tokens} tokens`)
     }
+    // Opus 5.6 ties thinking to the history before it; Claude Code already has the API drop (unbilled) what an
+    // edit made invalid, so no 400 here (bench/thinking_probe.py, 2026-12-22).
+    if (c.debug) await dbg($, c, `request ${key} ${req.model} messages=${req.messages.length} cut=${!!st.cut} stubs=${r.st.ids.length} tail=${req.messages.slice(-2).map((m: any) => m?.role)}`)
     return r.body ? next({ ...e, init: { ...init, body: JSON.stringify(r.body) } }) : next(e)
   }).catch(($, e, next) => next(e))
 
@@ -473,7 +491,7 @@ export const register: Register = on => {
     const autoNew = !!(await config($))?.autoNewChat
     return (
       <Box flexDirection="column">
-        <Text><Text color="green" bold>Last Token Active</Text>{pct > 0 ? <Text color="green">{`  −${pct}% quota`}</Text> : null}</Text>
+        <Text><Text color="green" bold>Last Token Active</Text>{pct > 0 ? <Text color="green">{`  ·  this chat −${pct}% quota ($${(s.quota_usd ?? 0).toFixed(2)})`}</Text> : null}{(s.week_pct ?? 0) > 0 ? <Text color="green">{`  ·  this week ${s.week_pct}% of weekly limit saved ($${(s.week_usd ?? 0).toFixed(2)})`}</Text> : null}</Text>
         {sw > 0 ? <Text dimColor>{`Long chat: this task started from a short summary (about ${sw}% less quota per message). Earlier messages stay on screen.`}</Text> : null}
         {nc > 0 && !autoNew ? <Text color="red">{`This chat is long. Starting a new chat for your next task uses about ${nc}% less quota per message.`}</Text> : null}
       </Box>
